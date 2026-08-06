@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# 运行时生成产物（页面一键重跑生成，不入库）
+data/coords.json
+data/coords_library.xlsx
+data/floorplan.png
+data/bbox_output.xml
+data/订单明细数据.csv
+data/算法*-组车结果.xlsx
+data/route_algo*.json
+data/detail_upload_tmp.xlsx
