@@ -63,41 +63,17 @@ AISLES = [
 ]
 
 
-def parse_raw_code(raw: str):
-    """
-    解析 xlsx 中的 9 位无连字符编码
-    例: A10010102 → 区域=A, 通道=10, 节=01, 层=01, 格=02
-    """
-    if not raw or len(raw) != 9:
-        return None
-    region = raw[0]
-    if region not in "ABCDEFKPQRST":
-        return None
-    try:
-        aisle = int(raw[1:3])
-        section = int(raw[3:5])
-        layer = int(raw[5:7])
-        slot = int(raw[7:9])
-    except ValueError:
-        return None
-    return {"region": region, "aisle": aisle, "section": section, "layer": layer, "slot": slot}
-
-
 def raw_to_map_code(raw: str):
     """
-    将 xlsx 9 位编码映射到地图 4 段编码（奇/偶）
-    规则：用第 4 段"层"的奇偶决定取"奇"还是"偶"
-    例: A10010102 → A-10-01-奇 (层=01, 奇数)
+    将 xlsx 货位编码映射为底图坐标库中的候选键列表（按优先级）。
+
+    兼容两套写法：
+      - 路顺/底数写法（无短横、含层格）：B14020406
+      - 底图标注写法（带短横、层用奇偶）：A-01-01-偶
+    例: B14020406 -> ['B14020406','B-14-02-04-06','B-14-02-偶']
+    无法解析时返回 None。
     """
-    parsed = parse_raw_code(raw)
-    if parsed is None:
-        return None
-    region = parsed["region"]
-    aisle = parsed["aisle"]
-    section = parsed["section"]
-    layer = parsed["layer"]
-    parity = "奇" if layer % 2 == 1 else "偶"
-    return f"{region}-{aisle:02d}-{section:02d}-{parity}"
+    return 组车算法.normalize_location_keys(raw) or None
 
 
 def build_route(xlsx_path: str = None, coords=None, out_path: str = None, with_box: bool = True):
@@ -182,29 +158,36 @@ def build_route(xlsx_path: str = None, coords=None, out_path: str = None, with_b
         seen_missed = set()
 
         for raw in data["raw_codes"]:
-            map_code = raw_to_map_code(raw)
-            if map_code is None:
+            candidates = raw_to_map_code(raw)
+            if not candidates:
                 # 格式非法：按原始编码去重后记入 missed
                 if raw not in seen_missed:
                     seen_missed.add(raw)
                     missed.append(raw)
                 continue
 
-            if map_code in seen_codes:
-                continue  # 去重
-            seen_codes.add(map_code)
+            # 在候选键中择优：第一个命中坐标库且未重复的
+            matched = None
+            for cand in candidates:
+                if cand in code_map and cand not in seen_codes:
+                    matched = cand
+                    break
 
-            if map_code in code_map:
-                pos = code_map[map_code]
-                stops.append({
-                    "raw": raw,
-                    "code": map_code,
-                    "x": pos["x"],
-                    "y": pos["y"],
-                })
-            else:
-                # 映射不到坐标库：去重后记入 missed，计为 1 个停靠点（不画点）
-                missed.append(raw)
+            if matched is None:
+                # 候选均映射不到坐标库（或已重复）：记入 missed（不画点）
+                if raw not in seen_missed:
+                    seen_missed.add(raw)
+                    missed.append(raw)
+                continue
+
+            seen_codes.add(matched)
+            pos = code_map[matched]
+            stops.append({
+                "raw": raw,
+                "code": matched,
+                "x": pos["x"],
+                "y": pos["y"],
+            })
 
         # 保留 xlsx 原始拣货顺序（组车结果已按任务号内货位路顺排序）
         # 后续如果需要最短路径，可启用下面的 greedy_nearest_neighbor()

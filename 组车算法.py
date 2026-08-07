@@ -33,6 +33,7 @@
 import csv
 import os
 import math
+import re
 from collections import defaultdict, Counter
 from datetime import datetime
 
@@ -164,7 +165,7 @@ def load_coords_library(path):
 
 
 def loc_to_coords_key(loc):
-    """拣货货位 → coords_library 编码的映射。
+    """拣货货位 → coords_library 编码的映射（奇偶4段，兼容旧调用）。
 
     货位编码规则：区域-通道-节-层-格（如 A01010106 → A 01 01 01 06）
     coords 编码规则：区域-通道-节-层奇偶（如 A-01-01-奇）
@@ -186,11 +187,43 @@ def loc_to_coords_key(loc):
     return f"{area}-{tongdao}-{jie}-{parity}"
 
 
+def normalize_location_keys(loc):
+    """返回货位编码在坐标库中可能的所有候选键（按优先级尝试）。
+
+    支持两套互相对应的写法：
+      - 路顺/底数写法（无短横、含层格）：B14020406 = 区域(1)+通道(2)+节(2)+层(2)+格(2)
+      - 底图标注写法（带短横、层用奇偶）：A-01-01-偶
+    例：B14020406 -> ['B14020406', 'B-14-02-04-06', 'B-14-02-偶']
+    这样无论路顺/底数用哪种写法，都能对齐到同一底图坐标。
+    """
+    s = str(loc).strip()
+    if not s:
+        return []
+    # 已是底图格式（带短横）：直接作为精确候选
+    if "-" in s:
+        return [s]
+    # 无短横：必须是 字母 + 8 位数字
+    m = re.match(r"^([A-Z])(\d{2})(\d{2})(\d{2})(\d{2})$", s)
+    if not m:
+        return [s]  # 无法识别，原样返回（可能精确命中）
+    region, corr, sect, layer, slot = m.groups()
+    parity = "奇" if int(layer) % 2 == 1 else "偶"
+    return [
+        s,                                       # 原样（坐标库若有无短横版）
+        f"{region}-{corr}-{sect}-{layer}-{slot}",  # 精确5段
+        f"{region}-{corr}-{sect}-{parity}",        # 奇偶4段
+    ]
+
+
 def get_loc_coords(loc, coords_lib):
-    """返回单个货位的 (x, y) 坐标；映射失败返回 None。"""
-    key = loc_to_coords_key(loc)
-    if key and key in coords_lib:
-        return coords_lib[key]
+    """返回单个货位的 (x, y) 坐标；映射失败返回 None。
+
+    会按 normalize_location_keys 产生的候选键依次尝试，
+    兼容路顺/底数（无短横）与底图（带短横+奇偶）两种货位编码写法。
+    """
+    for key in normalize_location_keys(loc):
+        if key in coords_lib:
+            return coords_lib[key]
     return None
 
 
@@ -202,12 +235,20 @@ def load_route_order(path):
 
     返回 {货位编码: 序号}，序号从 0 开始，值越小越优先。
     未在路顺文件中的货位编码不在此映射中（排序时排到最后）。
+    列名容错：支持"货位编码"/"货位号"/"货位码"/"拣货货位"等别名。
     """
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     ws = wb[wb.sheetnames[0]]
     rows = ws.iter_rows(values_only=True)
-    header = list(next(rows))
-    loc_idx = header.index("货位编码")
+    header = [str(h).strip() if h is not None else "" for h in next(rows)]
+    # 列名容错匹配
+    loc_idx = None
+    for alias in ("货位编码", "货位号", "货位码", "拣货货位"):
+        if alias in header:
+            loc_idx = header.index(alias)
+            break
+    if loc_idx is None:
+        raise ValueError("路顺文件缺少必需列：货位编码（或别名：货位号、货位码、拣货货位）")
     order = {}
     for seq, r in enumerate(rows):
         code = r[loc_idx]

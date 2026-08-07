@@ -23,15 +23,15 @@ COORDS_JSON = DATA_DIR / "coords.json"
 COORDS_XLSX = DATA_DIR / "coords_library.xlsx"
 FLOORPLAN_PNG = DATA_DIR / "floorplan.png"
 
-# 页面尺寸（横版 A3）
+# 页面尺寸（自动从 PDF 元数据获取，以下为默认值）
 PAGE_WIDTH = 1190.55
 PAGE_HEIGHT = 841.89
 
 # 底图渲染 DPI（200 DPI → 3308×2339 像素）
 FLOORPLAN_DPI = 200
 
-# 起终点关键词
-START_KEYWORD = "单证区"
+# 起终点关键词（包含匹配：PDF 中可能是"单证中心"而非"单证区"，"复核区1020㎡"而非"复核区"）
+START_KEYWORD = "单证"
 END_KEYWORD = "复核区"
 
 
@@ -64,25 +64,79 @@ def classify_code(text: str):
     判断文本是否是货位编码，返回类型：
     - "shelf": 4段奇/偶，如 A-01-01-奇
     - "grid":  5段，如 K-01-01-01-09
-    - "start": 单证区
-    - "end":   复核区
+    - "start": 包含"单证"
+    - "end":   包含"复核区"
     - None:    不是货位编码
     """
-    if text == START_KEYWORD:
+    if START_KEYWORD in text:
         return "start"
-    if text == END_KEYWORD:
+    if END_KEYWORD in text:
         return "end"
 
     parts = text.split("-")
-    if len(parts) == 4 and parts[-1] in ("奇", "偶") and parts[0][0] in "ABCDEFKPQRST":
+    if len(parts) == 4 and parts[-1] in ("奇", "偶") and parts[0][0].isalpha() and parts[0][0].isupper():
         return "shelf"
-    if len(parts) == 5 and parts[0][0] in "ABCDEFKPQRST":
+    if len(parts) == 5 and parts[0][0].isalpha() and parts[0][0].isupper():
         try:
             int(parts[1]); int(parts[2]); int(parts[3]); int(parts[4])
             return "grid"
         except ValueError:
             pass
     return None
+
+
+def detect_page_size(pdf_path: str):
+    """从 PDF 元数据自动获取页面尺寸和旋转角度。
+
+    返回 (page_width, page_height, rotation)——旋转后实际显示尺寸。
+    """
+    result = subprocess.run(["pdfinfo", pdf_path], capture_output=True, text=True)
+    width, height, rotation = 0.0, 0.0, 0
+    for line in result.stdout.splitlines():
+        if line.startswith("Page size:"):
+            # 格式: "Page size:       1417.32 x 2004.09 pts"
+            parts = line.split(":")[1].strip()
+            # "1417.32 x 2004.09 pts (rotated)" 或 "1417.32 x 2004.09 pts"
+            m = __import__("re").match(r"([\d.]+)\s*x\s*([\d.]+)", parts)
+            if m:
+                width = float(m.group(1))
+                height = float(m.group(2))
+        elif line.startswith("Page rot:"):
+            rotation = int(line.split(":")[1].strip())
+    # 旋转 90° 或 270° 时宽高互换
+    if rotation in (90, 270):
+        width, height = height, width
+    return width, height, rotation
+
+
+def detect_aisles(shelf_codes: dict, gap_threshold: float = 30.0):
+    """从货位编码的 y 坐标自动提取横向通道位置。
+
+    按 y 坐标聚类编码行，行间间隔即为通道位置。
+    返回 [{"id": 1, "y": 932.3, "label": "通道1"}, ...]
+    """
+    if not shelf_codes:
+        return []
+    y_positions = sorted(set(pos["y"] for pos in shelf_codes.values()))
+    if len(y_positions) < 2:
+        return []
+
+    # 聚类：间隔 > gap_threshold 算新行
+    clusters = [[y_positions[0]]]
+    for y in y_positions[1:]:
+        if y - clusters[-1][-1] > gap_threshold:
+            clusters.append([y])
+        else:
+            clusters[-1].append(y)
+
+    # 行间间隔中点即为通道 y 值
+    aisles = []
+    for i in range(1, len(clusters)):
+        y_top = max(clusters[i - 1])
+        y_bot = min(clusters[i])
+        y_mid = round((y_top + y_bot) / 2, 1)
+        aisles.append({"id": i, "y": y_mid, "label": f"通道{i}"})
+    return aisles
 
 
 def render_floorplan(pdf_path: str, out_dir: Path):
@@ -108,6 +162,11 @@ def extract_coords_from_pdf(pdf_path: str = None, out_dir: str = None):
 
     words = parse_bbox_xml(bbox_path)
 
+    # 自动检测页面尺寸和旋转（用于设置 SVG viewBox，与底图渲染尺寸一致）
+    # 注意：pdftotext -bbox 返回的坐标已是「旋转后（显示）空间」，
+    # 与 pdftoppm 渲染出的底图完全一致，因此坐标无需再做旋转变换，直接使用即可。
+    page_w, page_h, page_rot = detect_page_size(pdf_path)
+
     # 按类型分类
     shelf_codes = {}   # code -> {x, y}  (去重，取第一个)
     grid_codes = {}    # code -> {x, y}
@@ -119,7 +178,7 @@ def extract_coords_from_pdf(pdf_path: str = None, out_dir: str = None):
         if code_type is None:
             continue
 
-        # 不翻转，直接用 PDF 原生坐标
+        # 直接使用 pdftotext 坐标（已是旋转后显示空间，与底图对齐）
         x = (w["xMin"] + w["xMax"]) / 2
         y = (w["yMin"] + w["yMax"]) / 2
 
@@ -135,19 +194,24 @@ def extract_coords_from_pdf(pdf_path: str = None, out_dir: str = None):
                 grid_codes[w["text"]] = {"x": round(x, 2), "y": round(y, 2)}
 
     if start_coord is None or end_coord is None:
-        raise ValueError(f"底图中未找到起点「{START_KEYWORD}」或终点「{END_KEYWORD}」文字，"
+        raise ValueError(f"底图中未找到起点「{START_KEYWORD}」或终点「{END_KEYWORD}」相关文字，"
                          "请确认上传的是正确的仓库规划图 PDF")
+
+    # 自动提取横向通道（基于货位 y 坐标聚类）
+    aisles = detect_aisles(shelf_codes)
 
     # 构建输出
     coords = {
         "meta": {
-            "page_width": PAGE_WIDTH,
-            "page_height": PAGE_HEIGHT,
+            "page_width": page_w,
+            "page_height": page_h,
+            "page_rotation": page_rot,
             "shelf_count": len(shelf_codes),
             "grid_count": len(grid_codes),
             "total_count": len(shelf_codes) + len(grid_codes),
-            "coord_system": "左上原点（不翻转，PDF原生y）",
+            "coord_system": "左上原点（旋转后坐标，与底图对齐）",
         },
+        "aisles": aisles,
         "start": start_coord,
         "end": end_coord,
         "shelf_codes": {k: v for k, v in sorted(shelf_codes.items())},
@@ -162,6 +226,7 @@ def extract_coords_from_pdf(pdf_path: str = None, out_dir: str = None):
     render_floorplan(pdf_path, out)
 
     print(f"✅ 坐标提取完成:")
+    print(f"   页面旋转: {page_rot}°, 旋转后尺寸: {page_w}×{page_h}")
     print(f"   4段奇/偶编码: {len(shelf_codes)} 个")
     print(f"   5段编码: {len(grid_codes)} 个")
     print(f"   合计: {len(shelf_codes) + len(grid_codes)} 个")
@@ -193,7 +258,7 @@ def export_xlsx(out_dir=None):
 
     # 起终点
     for item in [coords["start"], coords["end"]]:
-        code_type = "start" if item["code"] == START_KEYWORD else "end"
+        code_type = "start" if START_KEYWORD in item["code"] else "end"
         ws.append([item["code"], code_type, item["x"], item["y"]])
 
     # 4段编码
@@ -235,15 +300,28 @@ def import_xlsx(out_dir=None):
         elif code_type == "grid":
             grid_codes[code] = {"x": float(x), "y": float(y)}
 
+    # 保留已有 coords.json 的页面尺寸/旋转信息（若存在），避免硬编码导致不同仓库错位
+    meta = {
+        "page_width": PAGE_WIDTH,
+        "page_height": PAGE_HEIGHT,
+        "page_rotation": 0,
+        "shelf_count": len(shelf_codes),
+        "grid_count": len(grid_codes),
+        "total_count": len(shelf_codes) + len(grid_codes),
+        "coord_system": "左上原点（旋转后坐标，与底图对齐）",
+    }
+    if coords_json.exists():
+        try:
+            old = json.loads(coords_json.read_text(encoding="utf-8"))
+            if old.get("meta"):
+                meta.update({k: old["meta"][k] for k in
+                             ("page_width", "page_height", "page_rotation")
+                             if k in old["meta"]})
+        except Exception:
+            pass
+
     coords = {
-        "meta": {
-            "page_width": PAGE_WIDTH,
-            "page_height": PAGE_HEIGHT,
-            "shelf_count": len(shelf_codes),
-            "grid_count": len(grid_codes),
-            "total_count": len(shelf_codes) + len(grid_codes),
-            "coord_system": "左上原点（不翻转，PDF原生y）",
-        },
+        "meta": meta,
         "start": start_coord,
         "end": end_coord,
         "shelf_codes": {k: v for k, v in sorted(shelf_codes.items())},

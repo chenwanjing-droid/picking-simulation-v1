@@ -29,7 +29,7 @@ app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # 上传上限 200MB
 # ── 配置 ──────────────────────────────────────────
 PT_PER_METER = 13.5833333333333  # 13.5833333333333 pt = 1 米
 
-AISLES = build_data.AISLES
+AISLES = build_data.AISLES  # 默认值，实际从 coords.json 动态读取
 
 # 底数文件必需的 18 列（严格校验，与规范一致）
 REQUIRED_DETAIL_COLUMNS = [
@@ -40,7 +40,7 @@ REQUIRED_DETAIL_COLUMNS = [
 
 DETAIL_XLSX = DATA_DIR / "detail.xlsx"
 FLOORPLAN_PDF = DATA_DIR / "规划图.pdf"
-ROUTE_ORDER_XLSX = DATA_DIR / "长春货位路顺.xlsx"
+ROUTE_ORDER_XLSX = DATA_DIR / "route_order.xlsx"
 COORDS_JSON = DATA_DIR / "coords.json"
 COORDS_XLSX = DATA_DIR / "coords_library.xlsx"
 FLOORPLAN_PNG = DATA_DIR / "floorplan.png"
@@ -73,8 +73,93 @@ def load_json(path):
 
 
 # ── 路径计算（不跨货架）─────────────────────────────
+def get_aisles():
+    """获取当前通道列表（从 coords.json 动态读取，无则用默认值）"""
+    if COORDS_JSON.exists():
+        try:
+            coords = load_json(COORDS_JSON)
+            if coords.get("aisles"):
+                return coords["aisles"]
+        except Exception:
+            pass
+    return AISLES
+
+
+def _codes_from_xlsx(path, aliases):
+    """读取 xlsx 某列（按别名优先）的所有货位编码集合；列缺失返回 None。"""
+    try:
+        wb = openpyxl.load_workbook(str(path), read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        header = [str(h).strip() if h is not None else "" for h in
+                  next(ws.iter_rows(min_row=1, max_row=1, values_only=True))]
+        wb.close()
+        col = None
+        for a in aliases:
+            if a in header:
+                col = header.index(a)
+                break
+        if col is None:
+            return None
+        # 重新打开读数据（read_only 迭代需重新读取）
+        wb = openpyxl.load_workbook(str(path), read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        codes = set()
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            v = row[col]
+            if v is not None:
+                codes.add(str(v).strip())
+        wb.close()
+        return codes
+    except Exception:
+        return None
+
+
+def check_match_rate():
+    """检查路顺/底数编码与底图坐标库的匹配率，返回告警信息（若过低）。
+
+    返回 dict: {"route": {...}, "detail": {...}, "warning": str|None}
+    """
+    if not COORDS_JSON.exists():
+        return {"route": None, "detail": None, "warning": None}
+    coords = load_json(COORDS_JSON)
+    floor_codes = set(coords.get("shelf_codes", {}).keys()) | set(coords.get("grid_codes", {}).keys())
+
+    def rate(codes):
+        if not codes:
+            return None
+        matched = sum(1 for c in codes if any(
+            k in floor_codes for k in 组车算法.normalize_location_keys(c)))
+        return matched, len(codes), matched / len(codes)
+
+    result = {"route": None, "detail": None, "warning": None}
+    route_codes = _codes_from_xlsx(ROUTE_ORDER_XLSX, ("货位编码", "货位号", "货位码", "拣货货位"))
+    detail_codes = _codes_from_xlsx(DETAIL_XLSX, ("拣货货位", "货位编码", "货位号", "货位码"))
+    if route_codes is not None:
+        r = rate(route_codes)
+        if r:
+            result["route"] = {"matched": r[0], "total": r[1], "rate": round(r[2], 3)}
+    if detail_codes is not None:
+        r = rate(detail_codes)
+        if r:
+            result["detail"] = {"matched": r[0], "total": r[1], "rate": round(r[2], 3)}
+
+    # 任一匹配率过低（<50%）则告警，提示可能错配不同仓库或底图不完整
+    THRESHOLD = 0.5
+    low = [k for k in ("route", "detail") if result[k] and result[k]["rate"] < THRESHOLD]
+    if low:
+        parts = []
+        for k in low:
+            name = "路顺" if k == "route" else "底数"
+            parts.append(f"{name}匹配率 {result[k]['rate']*100:.0f}%（{result[k]['matched']}/{result[k]['total']}）")
+        result["warning"] = ("⚠ 货位编码与底图坐标匹配率过低：" + "；".join(parts) +
+                             "。可能错配了不同仓库的文件，或底图未完整标注该仓库货位，"
+                             "未匹配到的货位将不显示坐标。")
+    return result
+
+
 def compute_polyline(stops, start, end):
     """计算完整折线（含拐点）"""
+    aisles = get_aisles()
     points = [{"x": start["x"], "y": start["y"]}]
 
     def leg(x1, y1, x2, y2):
@@ -82,8 +167,8 @@ def compute_polyline(stops, start, end):
             points.append({"x": x2, "y": y2})
         else:
             best_dist = float("inf")
-            best_ya = AISLES[0]["y"]
-            for aisle in AISLES:
+            best_ya = aisles[0]["y"]
+            for aisle in aisles:
                 ya = aisle["y"]
                 dist = abs(y1 - ya) + abs(x1 - x2) + abs(y2 - ya)
                 if dist < best_dist:
@@ -163,6 +248,7 @@ def api_status():
     return jsonify({
         "has_detail": DETAIL_XLSX.exists(),
         "has_floorplan": FLOORPLAN_PDF.exists(),
+        "has_route": ROUTE_ORDER_XLSX.exists(),
         "has_coords": COORDS_JSON.exists(),
         "algo_ready": {str(i): ROUTE_JSONS[i].exists() for i in range(1, 5)},
         "run": {"status": _run_state["status"], "error": _run_state["error"],
@@ -207,19 +293,129 @@ def api_upload_detail():
 
 @app.route("/api/upload/floorplan", methods=["POST"])
 def api_upload_floorplan():
-    """导入底图文件（PDF）→ 提取坐标 + 渲染底图"""
+    """导入底图（PDF）+ 路顺（xlsx）+ 底数（xlsx），三者必须同时提供"""
     f = request.files.get("file")
     if f is None or not f.filename:
-        return jsonify({"ok": False, "error": "未接收到文件"}), 400
+        return jsonify({"ok": False, "error": "未接收到底图文件"}), 400
+
+    f_route = request.files.get("route")
+    if f_route is None or not f_route.filename:
+        return jsonify({"ok": False, "error": "导入底图时必须同步导入货位路顺文件和底数文件，确保数据一致"}), 400
+
+    f_detail = request.files.get("detail")
+    if f_detail is None or not f_detail.filename:
+        return jsonify({"ok": False, "error": "导入底图时必须同步导入底数文件和货位路顺文件，确保数据一致"}), 400
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    # ── 校验路顺文件 ──
+    tmp_route = DATA_DIR / "route_upload_tmp.xlsx"
+    f_route.save(str(tmp_route))
+    try:
+        wb = openpyxl.load_workbook(str(tmp_route), read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+        wb.close()
+        headers = [str(h).strip() if h is not None else "" for h in header_row]
+        route_col = None
+        for alias in ("货位编码", "货位号", "货位码", "拣货货位"):
+            if alias in headers:
+                route_col = alias
+                break
+        if route_col is None:
+            tmp_route.unlink(missing_ok=True)
+            return jsonify({
+                "ok": False,
+                "error": "路顺文件缺少必需列：货位编码",
+                "missing": ["货位编码"],
+            }), 400
+    except Exception:
+        tmp_route.unlink(missing_ok=True)
+        return jsonify({"ok": False, "error": "路顺文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+
+    # ── 校验底数文件 ──
+    tmp_detail = DATA_DIR / "detail_upload_tmp.xlsx"
+    f_detail.save(str(tmp_detail))
+    try:
+        wb = openpyxl.load_workbook(str(tmp_detail), read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+        wb.close()
+        detail_headers = [str(h).strip() if h is not None else "" for h in header_row]
+    except Exception:
+        tmp_route.unlink(missing_ok=True)
+        tmp_detail.unlink(missing_ok=True)
+        return jsonify({"ok": False, "error": "底数文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+
+    missing_detail = [c for c in REQUIRED_DETAIL_COLUMNS if c not in detail_headers]
+    if missing_detail:
+        tmp_route.unlink(missing_ok=True)
+        tmp_detail.unlink(missing_ok=True)
+        return jsonify({
+            "ok": False,
+            "error": "底数文件字段错误，缺少以下必需列：",
+            "missing": missing_detail,
+            "required": REQUIRED_DETAIL_COLUMNS,
+        }), 400
+
+    # ── 全部校验通过，保存三个文件 ──
+    os.replace(str(tmp_route), str(ROUTE_ORDER_XLSX))
+    os.replace(str(tmp_detail), str(DETAIL_XLSX))
+
+    # 保存底图
     f.save(str(FLOORPLAN_PDF))
     try:
         coords = extract_coords.extract_coords_from_pdf(str(FLOORPLAN_PDF), str(DATA_DIR))
     except Exception as e:
         return jsonify({"ok": False, "error": f"底图解析失败：{e}"}), 400
 
-    return jsonify({"ok": True, "total_count": coords["meta"]["total_count"]})
+    # 校验路顺/底数与底图坐标的匹配率，过低则告警（防错配不同仓库）
+    match_info = check_match_rate()
+
+    return jsonify({
+        "ok": True,
+        "total_count": coords["meta"]["total_count"],
+        "match": match_info,
+    })
+
+
+@app.route("/api/upload/route", methods=["POST"])
+def api_upload_route():
+    """独立导入货位路顺文件（xlsx），不限定文件名，校验货位编码列"""
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return jsonify({"ok": False, "error": "未接收到文件"}), 400
+
+    tmp = DATA_DIR / "route_upload_tmp.xlsx"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    f.save(str(tmp))
+
+    try:
+        wb = openpyxl.load_workbook(str(tmp), read_only=True)
+        ws = wb[wb.sheetnames[0]]
+        header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+        wb.close()
+        headers = [str(h).strip() if h is not None else "" for h in header_row]
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return jsonify({"ok": False, "error": "文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+
+    # 尝试匹配"货位编码"及其别名
+    route_col = None
+    for alias in ("货位编码", "货位号", "货位码", "拣货货位"):
+        if alias in headers:
+            route_col = alias
+            break
+    if route_col is None:
+        tmp.unlink(missing_ok=True)
+        return jsonify({
+            "ok": False,
+            "error": "路顺文件缺少必需列：货位编码",
+            "missing": ["货位编码"],
+        }), 400
+
+    os.replace(str(tmp), str(ROUTE_ORDER_XLSX))
+    return jsonify({"ok": True, "matched_col": route_col, "columns": len(headers)})
 
 
 @app.route("/api/run", methods=["POST"])
@@ -364,8 +560,8 @@ def api_coords():
 
 @app.route("/api/aisles")
 def api_aisles():
-    """6 条横向通道 y 值和编号"""
-    return jsonify(AISLES)
+    """横向通道 y 值和编号（从 coords.json 动态读取）"""
+    return jsonify(get_aisles())
 
 
 @app.route("/api/path", methods=["POST"])
@@ -387,8 +583,14 @@ def api_path():
     stops = []
     missed = []
     for code in codes:
-        if code in code_map:
-            stops.append({"code": code, **code_map[code]})
+        # 用归一化候选键匹配，兼容路顺/底数（无短横）与底图（带短横+奇偶）写法
+        matched = None
+        for cand in 组车算法.normalize_location_keys(code):
+            if cand in code_map:
+                matched = cand
+                break
+        if matched:
+            stops.append({"code": matched, **code_map[matched]})
         else:
             missed.append(code)
 

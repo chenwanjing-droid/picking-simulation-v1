@@ -113,8 +113,9 @@
 <div id="app">
   <div id="toolbar">
     <div class="title">🚚 全域订单智能组车 & 拣选</div>
-    <button class="btn" id="btnImportDetail">📥 导入底数</button>
     <button class="btn" id="btnImportMap">🗺️ 导入底图</button>
+    <button class="btn" id="btnImportDetail">📥 导入底数</button>
+    <button class="btn" id="btnImportRoute">📋 导入路顺</button>
     <button class="btn" id="btnExport">📤 导出</button>
     <span id="runStatus"></span>
     <div id="algoTabs">
@@ -200,10 +201,37 @@
   </div>
 </div>
 
+<!-- 底图+路顺+底数 三文件导入弹窗 -->
+<div class="mask" id="mapMask">
+  <div class="modal">
+    <h3>🗺️ 导入底图、路顺与底数</h3>
+    <div class="body" style="line-height:2.2">
+      <p style="color:var(--warn);margin-bottom:8px">⚠ 三项文件必须同时导入，确保底图、路顺、底数数据一致</p>
+      <label style="display:block;margin-bottom:10px">
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">① 底图文件（PDF）</div>
+        <input type="file" id="mapFileInput" accept=".pdf" style="color:var(--text);font-size:13px">
+      </label>
+      <label style="display:block;margin-bottom:10px">
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">② 货位路顺文件（xlsx）</div>
+        <input type="file" id="routeFileInput" accept=".xlsx" style="color:var(--text);font-size:13px">
+      </label>
+      <label style="display:block">
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">③ 底数文件（xlsx）</div>
+        <input type="file" id="detailFileInput" accept=".xlsx" style="color:var(--text);font-size:13px">
+      </label>
+    </div>
+    <div class="foot">
+      <button class="btn" onclick="closeMapMask()">取消</button>
+      <button class="btn primary" id="btnDoMapUpload">确认导入</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <input type="file" id="fileDetail" accept=".xlsx" style="display:none">
 <input type="file" id="fileMap" accept=".pdf" style="display:none">
+<input type="file" id="fileRoute" accept=".xlsx" style="display:none">
 
 <script>
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -241,13 +269,10 @@ $("mapSvg").addEventListener("wheel", e=>{
 let drag=null;
 $("mapSvg").addEventListener("mousedown", e=>{ drag={x:e.clientX,y:e.clientY,vx:view.x,vy:view.y}; });
 window.addEventListener("mousemove", e=>{ if(!drag) return;
-  const sc = $("mapSvg").getScreenCTM().a / view.k; // 屏幕px → svg单位
-  view.x = drag.vx + (e.clientX-drag.x)/sc*1;
-  view.y = drag.vy + (e.clientY-drag.y)/sc*1;
-  // 换算：屏幕位移 ÷ (缩放系数 × svg像素比)
-  const ratio = $("mapSvg").getBoundingClientRect().width/1190.55;
-  view.x = drag.vx + (e.clientX-drag.x)/ratio;
-  view.y = drag.vy + (e.clientY-drag.y)/ratio;
+  // 屏幕位移 → svg用户单位（按当前 viewBox 实际比例换算，兼容任意页面尺寸）
+  const sc = $("mapSvg").getScreenCTM().a / view.k;
+  view.x = drag.vx + (e.clientX-drag.x)/sc;
+  view.y = drag.vy + (e.clientY-drag.y)/sc;
   applyView(); });
 window.addEventListener("mouseup", ()=>drag=null);
 $("zoomIn").onclick = ()=>{ view.k=Math.min(20,view.k*1.3); applyView(); };
@@ -266,6 +291,14 @@ async function loadStatic(){
   try{
     coordsData = await fetchJSON("/api/coords");
     aisles = await fetchJSON("/api/aisles");
+    // 动态设置 SVG viewBox 和底图尺寸，与 PDF 实际尺寸对齐
+    const pw = coordsData.meta.page_width || 1190.55;
+    const ph = coordsData.meta.page_height || 841.89;
+    const svg = $("mapSvg");
+    svg.setAttribute("viewBox", `0 0 ${pw} ${ph}`);
+    const img = $("floorImg");
+    img.setAttribute("width", pw);
+    img.setAttribute("height", ph);
     drawAisles();
   }catch(e){ /* 首次尚未生成坐标库时忽略 */ }
 }
@@ -353,8 +386,9 @@ function el(name, attrs, parent){
 }
 function drawAisles(){
   const g = $("aisleLayer"); g.innerHTML="";
+  const pw = coordsData?.meta?.page_width || 1190.55;
   aisles.forEach(a=>{
-    el("line",{x1:0,y1:a.y,x2:1190.55,y2:a.y,stroke:"#c8d2e0","stroke-width":0.8,
+    el("line",{x1:0,y1:a.y,x2:pw,y2:a.y,stroke:"#c8d2e0","stroke-width":0.8,
       "stroke-dasharray":"4 3",opacity:.35},g);
   });
 }
@@ -422,7 +456,48 @@ document.querySelectorAll("#algoTabs .tab").forEach(tab=>{
 
 /* ── 导入 ── */
 $("btnImportDetail").onclick = ()=>$("fileDetail").click();
-$("btnImportMap").onclick = ()=>$("fileMap").click();
+$("btnImportMap").onclick = ()=>{
+  // 重置弹窗中的文件选择
+  $("mapFileInput").value="";
+  $("routeFileInput").value="";
+  $("detailFileInput").value="";
+  $("mapMask").classList.add("show");
+};
+$("btnImportRoute").onclick = ()=>$("fileRoute").click();
+
+function closeMapMask(){ $("mapMask").classList.remove("show"); }
+
+// 底图+路顺+底数 三文件提交
+$("btnDoMapUpload").onclick = async ()=>{
+  const pdf = $("mapFileInput").files[0];
+  const route = $("routeFileInput").files[0];
+  const detail = $("detailFileInput").files[0];
+  if(!pdf){ toast("请选择底图 PDF 文件"); return; }
+  if(!route){ toast("请选择货位路顺 xlsx 文件"); return; }
+  if(!detail){ toast("请选择底数 xlsx 文件"); return; }
+  closeMapMask();
+  const fd = new FormData();
+  fd.append("file", pdf);
+  fd.append("route", route);
+  fd.append("detail", detail);
+  toast("正在解析底图、路顺与底数…", 60000);
+  try{
+    const r = await fetchJSON("/api/upload/floorplan",{method:"POST",body:fd});
+    $("floorImg").setAttribute("href","/data/floorplan.png?v="+Date.now());
+    coordsData = null; await loadStatic();
+    toast(`三项文件导入成功（提取 ${r.total_count} 个坐标），开始执行算法流程…`, 60000);
+    if (r.match && r.match.warning) {
+      showErr("⚠️ 货位编码匹配率偏低", r.match.warning);
+    }
+    startRun();
+  }catch(err){
+    if(err.missing){
+      showErr("⚠️ 文件字段错误",
+        (err.error||"") + '<br><span class="missing">' + err.missing.join("、") + "</span>" +
+        (err.required ? "<br><br>底数需包含以下 18 列：<br>" + err.required.join("、") : ""));
+    }else showErr("⚠️ 导入失败", err.error || "未知错误");
+  }
+};
 
 $("fileDetail").onchange = async e=>{
   const f = e.target.files[0]; e.target.value="";
@@ -431,8 +506,7 @@ $("fileDetail").onchange = async e=>{
   toast("正在上传并校验底数字段…", 60000);
   try{
     await fetchJSON("/api/upload/detail",{method:"POST",body:fd});
-    toast("底数导入成功，开始执行算法流程…", 60000);
-    startRun();
+    toast("底数导入成功", 60000);
   }catch(err){
     if(err.missing){
       showErr("⚠️ 底数文件字段错误",
@@ -442,24 +516,36 @@ $("fileDetail").onchange = async e=>{
   }
 };
 
-$("fileMap").onchange = async e=>{
+// 路顺独立导入
+$("fileRoute").onchange = async e=>{
   const f = e.target.files[0]; e.target.value="";
   if(!f) return;
   const fd = new FormData(); fd.append("file", f);
-  toast("正在解析底图 PDF…", 60000);
+  toast("正在上传并校验路顺文件…", 60000);
   try{
-    const r = await fetchJSON("/api/upload/floorplan",{method:"POST",body:fd});
-    $("floorImg").setAttribute("href","/data/floorplan.png?v="+Date.now());
-    coordsData = null; await loadStatic();
-    toast(`底图导入成功（提取 ${r.total_count} 个坐标），开始执行算法流程…`, 60000);
-    startRun();
-  }catch(err){ showErr("⚠️ 底图导入失败", err.error || "未知错误"); }
+    const r = await fetchJSON("/api/upload/route",{method:"POST",body:fd});
+    toast(`路顺文件导入成功（匹配列: ${r.matched_col}）`, 60000);
+  }catch(err){
+    if(err.missing){
+      showErr("⚠️ 路顺文件字段错误",
+        (err.error||"") + '<br><span class="missing">' + err.missing.join("、") + "</span>");
+    }else showErr("⚠️ 导入失败", err.error || "未知错误");
+  }
 };
 
 /* ── 执行算法 + 状态轮询 ── */
+const ALL_BTNS = ()=>["btnImportMap","btnImportDetail","btnImportRoute","btnExport"];
+const ALL_TABS = ()=>document.querySelectorAll("#algoTabs .tab");
+
+function setControlsDisabled(disabled){
+  ALL_BTNS().forEach(id=>{ const b=$(id); if(b) b.disabled=disabled; });
+  ALL_TABS().forEach(t=>{ t.style.pointerEvents=disabled?"none":"auto"; t.style.opacity=disabled?"0.45":"1"; });
+}
+
 async function startRun(){
+  setControlsDisabled(true);
   try{ await fetchJSON("/api/run",{method:"POST"}); }
-  catch(e){ if(e.error) toast(e.error); }
+  catch(e){ if(e.error) toast(e.error); setControlsDisabled(false); }
   pollStatus();
 }
 let polling=false;
@@ -478,11 +564,13 @@ async function pollStatus(){
     }
     if(run.status==="error"){
       rs.className="error"; rs.textContent="执行失败";
+      setControlsDisabled(false);
       showErr("⚠️ 算法执行失败", run.error || "未知错误");
       break;
     }
     if(run.status==="done"){
       rs.className=""; rs.textContent="✅ 算法执行完成";
+      setControlsDisabled(false);
       summaries = {};
       try{ await loadSummary(curAlgo); }catch(e){}
       toast("✅ 算法执行完成，数据已更新");

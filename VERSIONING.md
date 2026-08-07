@@ -3,7 +3,7 @@
 本仓库用于 **picking-simulation** 项目的多版本管理与存档。目标是：每发布一个里程碑版本，都能在 GitHub 上留下可追溯的 Release，并在本地保留一份离线源码归档，实现**多版本并存、互不覆盖**。
 
 > 仓库当前地址：`https://github.com/chenwanjing-droid/picking-simulation-v1`
-> 当前状态（2026-08-06 核实）：已有 **1 个 Tag（`v1.0.0`）**，但**尚未建立正式 Release**。
+> 当前状态（2026-08-07 核实）：已有 **2 个 Tag（`v1.0.0`、`v2.0.0`）**，均已建立正式 Release，多版本并存、互不覆盖。
 
 ---
 
