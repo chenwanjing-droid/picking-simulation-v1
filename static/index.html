@@ -36,7 +36,7 @@
   .tab.active { background:rgba(0,232,238,.16); color:var(--accent); border-color:var(--accent);
     box-shadow:0 0 12px rgba(0,232,238,.4), inset 0 0 8px rgba(0,232,238,.12);
     text-shadow:0 0 6px rgba(0,232,238,.6); font-weight:600; }
-  #runStatus { font-size:12px; color:var(--muted); max-width:340px; overflow:hidden;
+  #runStatus { font-size:16px; color:var(--muted); max-width:340px; overflow:hidden;
     text-overflow:ellipsis; white-space:nowrap; }
   #runStatus.running { color:var(--warn); }
   #runStatus.error { color:var(--danger); }
@@ -107,6 +107,23 @@
   #toast { position:fixed; top:60px; left:50%; transform:translateX(-50%); background:#132644;
     border:1px solid var(--accent); color:var(--text); padding:10px 20px; border-radius:8px;
     font-size:13px; z-index:200; display:none; }
+
+  /* ── 算法计算进度遮罩（封锁交互）── */
+  .run-overlay { position:fixed; inset:0; z-index:300; display:none;
+    align-items:center; justify-content:center; background:rgba(4,8,18,.82);
+    backdrop-filter:blur(2px); cursor:wait; }
+  .run-overlay.show { display:flex; }
+  .run-card { text-align:center; padding:34px 44px; }
+  .run-card .ttl { color:var(--text); font-size:16px; font-weight:600; margin-bottom:18px; }
+  .run-log { color:var(--warn); font-size:18px; font-weight:700; line-height:1.6;
+    max-width:74vw; word-break:break-all; min-height:30px; }
+  .run-hint { color:var(--muted); font-size:13px; margin-top:18px; letter-spacing:.5px; }
+  .prog { width:340px; max-width:80vw; height:10px; margin:20px auto 0;
+    background:rgba(255,255,255,.08); border-radius:6px; overflow:hidden; }
+  .prog-bar { height:100%; width:42%; margin-left:-42%; border-radius:6px;
+    background:linear-gradient(90deg,var(--accent),#7af9ff);
+    animation:progSlide 1.3s ease-in-out infinite; }
+  @keyframes progSlide { 0% { margin-left:-42%; } 100% { margin-left:100%; } }
 </style>
 </head>
 <body>
@@ -204,9 +221,9 @@
 <!-- 底图+路顺+底数 三文件导入弹窗 -->
 <div class="mask" id="mapMask">
   <div class="modal">
-    <h3>🗺️ 导入底图、路顺与底数</h3>
+    <h3>🗺️ 导入底图（路顺/底数可选）</h3>
     <div class="body" style="line-height:2.2">
-      <p style="color:var(--warn);margin-bottom:8px">⚠ 三项文件必须同时导入，确保底图、路顺、底数数据一致</p>
+      <p style="color:var(--warn);margin-bottom:8px">① 底图必选。若路顺/底数此前已导入，可只传底图重新提取坐标（复用已有路顺/底数）；如需更换，可一并上传对应文件。</p>
       <label style="display:block;margin-bottom:10px">
         <div style="color:var(--text);font-weight:600;margin-bottom:4px">① 底图文件（PDF）</div>
         <input type="file" id="mapFileInput" accept=".pdf" style="color:var(--text);font-size:13px">
@@ -228,6 +245,16 @@
 </div>
 
 <div id="toast"></div>
+
+<!-- 算法计算中：进度遮罩（全屏封锁鼠标交互） -->
+<div class="run-overlay" id="runOverlay">
+  <div class="run-card">
+    <div class="ttl">🔄 算法计算中…</div>
+    <div class="run-log" id="runOverlayLog">算法运行中…</div>
+    <div class="prog"><div class="prog-bar"></div></div>
+    <div class="run-hint">计算中，请勿操作，预计约 2.5 分钟</div>
+  </div>
+</div>
 
 <input type="file" id="fileDetail" accept=".xlsx" style="display:none">
 <input type="file" id="fileMap" accept=".pdf" style="display:none">
@@ -467,25 +494,29 @@ $("btnImportRoute").onclick = ()=>$("fileRoute").click();
 
 function closeMapMask(){ $("mapMask").classList.remove("show"); }
 
-// 底图+路顺+底数 三文件提交
+// 导入底图：底图必选；路顺/底数可选（已存在则复用）
 $("btnDoMapUpload").onclick = async ()=>{
   const pdf = $("mapFileInput").files[0];
   const route = $("routeFileInput").files[0];
   const detail = $("detailFileInput").files[0];
   if(!pdf){ toast("请选择底图 PDF 文件"); return; }
-  if(!route){ toast("请选择货位路顺 xlsx 文件"); return; }
-  if(!detail){ toast("请选择底数 xlsx 文件"); return; }
+  // 查询当前是否已有路顺/底数，决定是否必填
+  let st = {has_route:false, has_detail:false};
+  try{ st = await fetchJSON("/api/status"); }catch(e){}
+  if(!route && !st.has_route){ toast("请选择货位路顺 xlsx 文件（或先导入路顺）"); return; }
+  if(!detail && !st.has_detail){ toast("请选择底数 xlsx 文件（或先导入底数）"); return; }
   closeMapMask();
   const fd = new FormData();
   fd.append("file", pdf);
-  fd.append("route", route);
-  fd.append("detail", detail);
-  toast("正在解析底图、路顺与底数…", 60000);
+  if(route) fd.append("route", route);
+  if(detail) fd.append("detail", detail);
+  const reuse = (!route && st.has_route) || (!detail && st.has_detail);
+  toast(reuse ? "正在重新提取底图坐标（复用已有路顺/底数）…" : "正在解析底图、路顺与底数…", 60000);
   try{
     const r = await fetchJSON("/api/upload/floorplan",{method:"POST",body:fd});
     $("floorImg").setAttribute("href","/data/floorplan.png?v="+Date.now());
     coordsData = null; await loadStatic();
-    toast(`三项文件导入成功（提取 ${r.total_count} 个坐标），开始执行算法流程…`, 60000);
+    toast(`底图导入成功（提取 ${r.total_count} 个坐标），开始执行算法流程…`, 60000);
     if (r.match && r.match.warning) {
       showErr("⚠️ 货位编码匹配率偏低", r.match.warning);
     }
@@ -545,31 +576,39 @@ function setControlsDisabled(disabled){
 async function startRun(){
   setControlsDisabled(true);
   try{ await fetchJSON("/api/run",{method:"POST"}); }
-  catch(e){ if(e.error) toast(e.error); setControlsDisabled(false); }
+  catch(e){ if(e.error) toast(e.error); setControlsDisabled(false); return; }
+  showRunOverlay();
   pollStatus();
 }
+function showRunOverlay(){ const o=$("runOverlay"); if(o) o.classList.add("show"); }
+function hideRunOverlay(){ const o=$("runOverlay"); if(o) o.classList.remove("show"); }
 let polling=false;
 async function pollStatus(){
   if(polling) return; polling=true;
   const rs = $("runStatus");
+  const ovLog = $("runOverlayLog");
   while(true){
     let st;
     try{ st = await fetchJSON("/api/status"); }catch(e){ break; }
     const run = st.run;
     if(run.status==="running"){
+      const msg = run.logs.length ? run.logs[run.logs.length-1] : "算法运行中…";
       rs.className="running";
-      rs.textContent = run.logs.length ? run.logs[run.logs.length-1] : "算法运行中…";
+      rs.textContent = msg;
+      if(ovLog) ovLog.textContent = msg;
       await new Promise(r=>setTimeout(r,2000));
       continue;
     }
     if(run.status==="error"){
       rs.className="error"; rs.textContent="执行失败";
+      hideRunOverlay();
       setControlsDisabled(false);
       showErr("⚠️ 算法执行失败", run.error || "未知错误");
       break;
     }
     if(run.status==="done"){
       rs.className=""; rs.textContent="✅ 算法执行完成";
+      hideRunOverlay();
       setControlsDisabled(false);
       summaries = {};
       try{ await loadSummary(curAlgo); }catch(e){}

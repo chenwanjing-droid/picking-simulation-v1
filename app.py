@@ -293,76 +293,90 @@ def api_upload_detail():
 
 @app.route("/api/upload/floorplan", methods=["POST"])
 def api_upload_floorplan():
-    """导入底图（PDF）+ 路顺（xlsx）+ 底数（xlsx），三者必须同时提供"""
+    """导入底图（PDF）。路顺/底数若已存在可只传底图重提取坐标（复用已有）；
+    也可底图+路顺+底数三件套一起导入（校验更严格，确保一致）。"""
     f = request.files.get("file")
     if f is None or not f.filename:
         return jsonify({"ok": False, "error": "未接收到底图文件"}), 400
 
     f_route = request.files.get("route")
-    if f_route is None or not f_route.filename:
-        return jsonify({"ok": False, "error": "导入底图时必须同步导入货位路顺文件和底数文件，确保数据一致"}), 400
-
     f_detail = request.files.get("detail")
-    if f_detail is None or not f_detail.filename:
-        return jsonify({"ok": False, "error": "导入底图时必须同步导入底数文件和货位路顺文件，确保数据一致"}), 400
+    have_route = f_route is not None and bool(f_route.filename)
+    have_detail = f_detail is not None and bool(f_detail.filename)
+
+    # 若未提供路顺/底数，则要求云端已有对应文件（复用，避免错配不同仓库）
+    if not have_route and not ROUTE_ORDER_XLSX.exists():
+        return jsonify({"ok": False,
+                        "error": "尚未导入货位路顺文件，请在导入底图时一并上传路顺文件"}), 400
+    if not have_detail and not DETAIL_XLSX.exists():
+        return jsonify({"ok": False,
+                        "error": "尚未导入底数文件，请在导入底图时一并上传底数文件"}), 400
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # ── 校验路顺文件 ──
-    tmp_route = DATA_DIR / "route_upload_tmp.xlsx"
-    f_route.save(str(tmp_route))
-    try:
-        wb = openpyxl.load_workbook(str(tmp_route), read_only=True)
-        ws = wb[wb.sheetnames[0]]
-        header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
-        wb.close()
-        headers = [str(h).strip() if h is not None else "" for h in header_row]
-        route_col = None
-        for alias in ("货位编码", "货位号", "货位码", "拣货货位"):
-            if alias in headers:
-                route_col = alias
-                break
-        if route_col is None:
+    tmp_route = None
+    if have_route:
+        # ── 校验路顺文件 ──
+        tmp_route = DATA_DIR / "route_upload_tmp.xlsx"
+        f_route.save(str(tmp_route))
+        try:
+            wb = openpyxl.load_workbook(str(tmp_route), read_only=True)
+            ws = wb[wb.sheetnames[0]]
+            header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+            wb.close()
+            headers = [str(h).strip() if h is not None else "" for h in header_row]
+            route_col = None
+            for alias in ("货位编码", "货位号", "货位码", "拣货货位"):
+                if alias in headers:
+                    route_col = alias
+                    break
+            if route_col is None:
+                tmp_route.unlink(missing_ok=True)
+                return jsonify({
+                    "ok": False,
+                    "error": "路顺文件缺少必需列：货位编码",
+                    "missing": ["货位编码"],
+                }), 400
+        except Exception:
             tmp_route.unlink(missing_ok=True)
+            return jsonify({"ok": False, "error": "路顺文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+
+    tmp_detail = None
+    if have_detail:
+        # ── 校验底数文件 ──
+        tmp_detail = DATA_DIR / "detail_upload_tmp.xlsx"
+        f_detail.save(str(tmp_detail))
+        try:
+            wb = openpyxl.load_workbook(str(tmp_detail), read_only=True)
+            ws = wb[wb.sheetnames[0]]
+            header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+            wb.close()
+            detail_headers = [str(h).strip() if h is not None else "" for h in header_row]
+        except Exception:
+            if tmp_route:
+                tmp_route.unlink(missing_ok=True)
+            tmp_detail.unlink(missing_ok=True)
+            return jsonify({"ok": False, "error": "底数文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+
+        missing_detail = [c for c in REQUIRED_DETAIL_COLUMNS if c not in detail_headers]
+        if missing_detail:
+            if tmp_route:
+                tmp_route.unlink(missing_ok=True)
+            tmp_detail.unlink(missing_ok=True)
             return jsonify({
                 "ok": False,
-                "error": "路顺文件缺少必需列：货位编码",
-                "missing": ["货位编码"],
+                "error": "底数文件字段错误，缺少以下必需列：",
+                "missing": missing_detail,
+                "required": REQUIRED_DETAIL_COLUMNS,
             }), 400
-    except Exception:
-        tmp_route.unlink(missing_ok=True)
-        return jsonify({"ok": False, "error": "路顺文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
 
-    # ── 校验底数文件 ──
-    tmp_detail = DATA_DIR / "detail_upload_tmp.xlsx"
-    f_detail.save(str(tmp_detail))
-    try:
-        wb = openpyxl.load_workbook(str(tmp_detail), read_only=True)
-        ws = wb[wb.sheetnames[0]]
-        header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
-        wb.close()
-        detail_headers = [str(h).strip() if h is not None else "" for h in header_row]
-    except Exception:
-        tmp_route.unlink(missing_ok=True)
-        tmp_detail.unlink(missing_ok=True)
-        return jsonify({"ok": False, "error": "底数文件无法解析，请上传有效的 .xlsx Excel 文件"}), 400
+    # ── 校验通过，按需保存（仅替换提供的文件；未提供的复用已有）──
+    if tmp_route is not None:
+        os.replace(str(tmp_route), str(ROUTE_ORDER_XLSX))
+    if tmp_detail is not None:
+        os.replace(str(tmp_detail), str(DETAIL_XLSX))
 
-    missing_detail = [c for c in REQUIRED_DETAIL_COLUMNS if c not in detail_headers]
-    if missing_detail:
-        tmp_route.unlink(missing_ok=True)
-        tmp_detail.unlink(missing_ok=True)
-        return jsonify({
-            "ok": False,
-            "error": "底数文件字段错误，缺少以下必需列：",
-            "missing": missing_detail,
-            "required": REQUIRED_DETAIL_COLUMNS,
-        }), 400
-
-    # ── 全部校验通过，保存三个文件 ──
-    os.replace(str(tmp_route), str(ROUTE_ORDER_XLSX))
-    os.replace(str(tmp_detail), str(DETAIL_XLSX))
-
-    # 保存底图
+    # 保存底图并重提取坐标
     f.save(str(FLOORPLAN_PDF))
     try:
         coords = extract_coords.extract_coords_from_pdf(str(FLOORPLAN_PDF), str(DATA_DIR))
@@ -376,6 +390,8 @@ def api_upload_floorplan():
         "ok": True,
         "total_count": coords["meta"]["total_count"],
         "match": match_info,
+        "reused_route": not have_route,
+        "reused_detail": not have_detail,
     })
 
 

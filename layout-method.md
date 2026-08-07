@@ -168,6 +168,22 @@ viewBox="0 0 {页面宽度} {页面高度}"   # 由 coords.json 的 meta 动态�
   切换算法 Tab 重置回汇总口径。未映射编码按去重后每个计为 1 个停靠点（不计入地图画点）。
 - **缩放平移**：滚轮缩放、拖拽平移、右上角 ＋/－/复位 按钮。
 
+### 9.1 算法计算中进度遮罩（封锁交互）
+
+上传三项文件并触发 `POST /api/run` 后，后台约需 2.5 分钟跑完完整流程。此期间前端：
+
+- **全屏遮罩** `#runOverlay`（`position:fixed; inset:0; z-index:300`）覆盖整个页面，**拦截所有鼠标点击**，
+  鼠标指针变为 `wait`，用户无法操作地图/车次/搜索/导入/导出/Tab 等任何控件，避免"以为算完了"或"怀疑算错"。
+- 遮罩中央显示**放大的黄色流程字**（`#runOverlayLog`，`--warn` 色、`18px`、加粗）——实时同步
+  `GET /api/status` 返回的**最新一条**运行日志（如"执行组车算法…""构建算法3路顺数据…"）。
+- 遮罩中央还有一条**不确定动画进度条**（`#prog-bar`，CSS `@keyframes progSlide` 循环滑动），
+  仅表示"正在计算、请等待"，**不显示真实百分比**（采用不确定动画而非后端进度上报）。
+- 同时顶部 `#runStatus` 黄色流程字也**全局放大到 16px**（含 running/done/error 各态）。
+- 计算结束（`done`/`error`）后遮罩自动消失、控件恢复可用；失败时弹出错误提示。
+
+> 设计取舍：进度条用**不确定动画**而非真实百分比，因此**无需改动后端** `app.py`；
+> 若日后需要真实进度，可在 `run_pipeline` 埋点上报 `progress` 并由 `/api/status` 返回。
+
 ## 10. 后端接口（留的"口子"）
 
 Flask 提供数据接口，前端用 fetch 读取：
@@ -175,10 +191,10 @@ Flask 提供数据接口，前端用 fetch 读取：
 | 接口 | 作用 |
 |---|---|
 | `POST /api/upload/detail` | 导入底数 xlsx（不校验文件名，严格校验规范 18 列，缺列返回缺失清单） |
-| `POST /api/upload/floorplan` | 导入底图 PDF + 路顺 xlsx（**必须同时提供**，路顺缺失时拒绝导入；校验"货位编码"列） |
+| `POST /api/upload/floorplan` | 导入底图 PDF；**路顺/底数可选**——若云端已存在则只传底图即可重提取坐标（复用已有路顺/底数），返回 `reused_route`/`reused_detail` 标记；若同时上传则严格校验（路顺需"货位编码"列，底数需规范 18 列） |
 | `POST /api/upload/route` | 独立导入货位路顺 xlsx（不限定文件名，校验"货位编码"列，支持别名容错） |
 | `POST /api/run` | 后台执行完整流程（组车 4 算法 + 4 套路顺构建） |
-| `GET /api/status` | 导入/产物就绪状态 + 算法运行日志轮询 |
+| `GET /api/status` | 导入/产物就绪状态 + 算法运行日志轮询（`run.status`=idle/running/done/error，`run.logs` 为日志数组；前端据此驱动进度遮罩） |
 | `GET /api/export/list` | 5 个可导出文件（coords_library.xlsx + 算法1~4-组车结果.xlsx）就绪状态 |
 | `GET /api/export?files=...` | 按 key 导出 1~N 个文件，多个自动打包 zip |
 | `GET /api/summary?algo=N` | 第 N 套路顺汇总（每车次路径 + 总体结论，距离同时给 pt 和米） |
