@@ -1,7 +1,7 @@
 # 全域订单智能组车 & 拣选 —— Web 应用
 
 > 版本：**v1.0.0**（首个存档版本）
-> 线上地址：**https://ab7f25401f28489c6.gz3.agentos-app.net**
+> 线上地址：**https://a87760a04a0b51d98.sh7.agentos-app.net**
 > 存档日期：2026-08-06
 
 基于仓库规划图与商品明细底数，实现 4 套组车算法模拟、拣货路顺（不跨货架路径）
@@ -70,3 +70,16 @@
 | `v1.0.0` | 2026-08-06 | 首个存档版本：完整前后端交互（导入/导出/4 算法路顺展示）、数字孪生视觉风格 |
 
 > 后续迭代递增标签（v1.1.0、v2.0.0 …），每个标签对应线上应用的一个可追溯快照。
+
+
+---
+
+## 五、多版本存档（Tag + Release）
+
+本仓库采用 **Git Tag + GitHub Release** 做多版本并存：每个版本一个独立 Tag，GitHub 自动为 Tag 生成一份源码快照（`zip` / `tar.gz`），互不覆盖。
+
+- 版本清单：[CHANGELOG.md](CHANGELOG.md)
+- 存档规范：[VERSIONING.md](VERSIONING.md)
+- 一键建 Release / 拉取归档：[scripts/archive_version.sh](scripts/archive_version.sh)
+
+> v1.0.0 独立部署地址：**https://a87760a04a0b51d98.sh7.agentos-app.net**（与版本2的部署地址相互独立、互不干扰）。
