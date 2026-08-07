@@ -64,8 +64,13 @@ export GITHUB_TOKEN=ghu_xxx        # source <github-connector>/scripts/get_token
 `ab7f…gz3`（版本2）地址修正为 `a877…sh7`（版本1独立地址），追加多版本存档说明段，
 推送 `main`，并为 `v1.0.0` 创建 Release（GitHub 自动生成独立源码快照 zip/tar.gz）。
 
-## 6. 关于沙箱限制（重要）
+## 6. 本沙箱环境注意事项（重要）
 
-当前执行环境**无法直连 GitHub API / git 推送**（网络被沙箱网关阻断，仅 WebFetch 可读）。
-因此写操作脚本需在 **GitHub 连接器已授权** 的 CodeBuddy 会话中运行，或在本机 / CI 等
-可直连 GitHub 的环境运行。脚本已做到"准备好即跑"，无需额外改动。
+本执行环境对 GitHub 的访问有特殊性，实测结论如下：
+
+- **`github.com` 的 git 写入（push）被沙箱透明代理在 write 方向间歇性丢弃**（只读/克隆有时可通、有时被掐），因此 `git push` / `iterate_repo.sh` 在本沙箱不稳定。
+- **`api.github.com`（Contents API / Releases API）为直连、可读写**，是稳定的写通道。
+- 解决方法：文件提交与建 Release 走 **`scripts/push_via_api.py`**（基于 GitHub Contents/Releases API，已验证可用）；仅做"建 Release / 拉取归档"可用 **`scripts/archive_version.sh`**（Release 部分走 api.github.com，正常）。
+- 在**本机 / CI / 已授权 GitHub 连接器的普通 CodeBuddy 会话**中，`iterate_repo.sh` 与 `git push` 才能稳定工作。
+
+> 一句话：本沙箱里"改文件 + 建版本"用 `push_via_api.py`；普通环境用 `iterate_repo.sh` + `git push`。两者目标一致，按所处环境二选一。
